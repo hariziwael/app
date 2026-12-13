@@ -1,8 +1,9 @@
 import { useParams, useNavigate } from 'react-router-dom'
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { CameraFeed, type CameraFeedRef } from '../components/CameraFeed'
-import { usePeerConnection } from '../components/PeerConnectionManager'
-import type { ConnectionState, ParticipantRole, RoomParticipant } from '../types'
+import { useWebRTC } from '../hooks/useWebRTC'
+import { useSocket } from '../hooks/useSocket'
+import type { ConnectionState, RoomParticipant, ParticipantRole } from '../types'
 
 export default function WaitingRoom() {
   const { code } = useParams()
@@ -17,71 +18,144 @@ export default function WaitingRoom() {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [cameraReady, setCameraReady] = useState(false)
-  const [otherParticipant] = useState<RoomParticipant | null>(null)
+  const [otherParticipant, setOtherParticipant] = useState<RoomParticipant | null>(null)
   const [statusMessage, setStatusMessage] = useState('Initializing...')
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false)
+  const [connectionState, setConnectionState] = useState<ConnectionState>('INITIALIZING')
 
   // Refs
   const localCameraRef = useRef<CameraFeedRef>(null)
   const remoteVideoRef = useRef<HTMLVideoElement>(null)
   const hasNavigatedRef = useRef(false)
 
+  // Track other participant ID for signaling
+  const otherParticipantIdRef = useRef<string | null>(null)
+
+  // Socket.IO setup for room synchronization
+  const {
+    connectionState: socketConnectionState,
+    sendOffer,
+    sendAnswer,
+    sendIceCandidate,
+  } = useSocket({
+    roomCode,
+    participantToken,
+    participantRole,
+    onRoomUpdated: (data) => {
+      // Update other participant state from room update
+      // data.participants is RoomParticipant[] from the backend
+      console.log('Room updated:', data);
+
+      // Find the other participant (not the local one)
+      // Use token comparison since participant IDs are unique per session
+      const other = data.participants.find(
+        (p) => p.token !== participantToken && p.token !== undefined
+      );
+
+      if (other) {
+        setOtherParticipant({
+          id: other.id,
+          name: other.name || 'Partner',
+          role: other.role,
+          connected: other.connected !== undefined ? other.connected : true,
+          joinedAt: other.joinedAt || new Date(),
+          token: other.token,
+          cameraReady: other.cameraReady || false,
+        });
+      } else if (data.participants.length > 1) {
+        // If we can't find the specific other participant, use the second participant
+        const secondParticipant = data.participants.find(
+          (p) => p.token !== participantToken && p.token !== undefined
+        );
+        if (secondParticipant) {
+          setOtherParticipant({
+            id: secondParticipant.id,
+            name: secondParticipant.name || 'Partner',
+            role: secondParticipant.role,
+            connected: secondParticipant.connected !== undefined ? secondParticipant.connected : true,
+            joinedAt: secondParticipant.joinedAt || new Date(),
+            token: secondParticipant.token,
+            cameraReady: secondParticipant.cameraReady || false,
+          });
+        }
+      }
+
+      // Update connection state from room status
+      // Map RoomStatus to ConnectionState
+      const statusMap: Record<string, ConnectionState> = {
+        'WAITING': 'CONNECTING',
+        'READY': 'CONNECTED',
+        'ACTIVE': 'CONNECTED',
+        'COMPLETED': 'DISCONNECTED',
+      };
+      setConnectionState(statusMap[data.status] || 'CONNECTING');
+    },
+    onWebRTCOffer: (data) => {
+      otherParticipantIdRef.current = data.fromParticipantId;
+      handleOffer(data.offer);
+    },
+    onWebRTCAnswer: (data) => {
+      otherParticipantIdRef.current = data.fromParticipantId;
+      handleAnswer(data.answer);
+    },
+    onWebRTCIceCandidate: (data) => {
+      otherParticipantIdRef.current = data.fromParticipantId;
+      handleIceCandidate(data.candidate);
+    },
+    onError: (error) => {
+      console.error('Socket error:', error);
+      setStatusMessage(`Connection error: ${error.message}`);
+    },
+  })
+
+  // Helper to get other participant ID
+  const getOtherParticipantId = useCallback((): string => {
+    if (otherParticipantIdRef.current) {
+      return otherParticipantIdRef.current;
+    }
+    // Fallback to role-based ID
+    return participantRole === 'A' ? 'participant-B' : 'participant-A';
+  }, [participantRole]);
+
   // WebRTC peer connection
   const {
-    connectionState,
+    connectionState: webrtcConnectionState,
     iceConnectionState,
     remoteStream,
-    isConnected,
-    isConnecting,
-  } = usePeerConnection({
+    createOffer: _createOffer,
+    handleOffer,
+    handleAnswer,
+    handleIceCandidate,
+  } = useWebRTC({
     roomCode,
     participantToken,
     participantRole,
     localStream,
     remoteVideoRef,
-    onConnectionStateChange: (state) => {
-      console.log('Connection state:', state);
-      updateStatusMessage(state);
+    onConnectionStateChange: (_state: ConnectionState) => {
+      // Combined state: if socket is connected AND webRTC is connected, we're fully connected
+      const combined = socketConnectionState === 'CONNECTED' && webrtcConnectionState === 'CONNECTED' ? 'CONNECTED' : socketConnectionState === 'CONNECTED' ? 'CONNECTING' : 'INITIALIZING';
+      setConnectionState(combined);
     },
-    onICEConnectionStateChange: (state) => {
+    onICEConnectionStateChange: (state: import('../types').ICEConnectionState) => {
       console.log('ICE state:', state);
     },
     onRemoteStream: () => {
       console.log('Remote stream received');
       setStatusMessage('Connected!');
     },
-    onError: (error) => {
+    onError: (error: string) => {
       console.error('WebRTC error:', error);
       setStatusMessage(`Connection error: ${error}`);
     },
-    autoStart: true,
+    sendOffer,
+    sendAnswer,
+    sendIceCandidate,
+    getOtherParticipantId,
   })
 
-  // Update status message based on connection state
-  const updateStatusMessage = useCallback((state: ConnectionState) => {
-    switch (state) {
-      case 'INITIALIZING':
-        setStatusMessage('Initializing...');
-        break;
-      case 'CONNECTING':
-        setStatusMessage('Connecting to room...');
-        break;
-      case 'CONNECTED':
-        setStatusMessage('Connected!');
-        break;
-      case 'RECONNECTING':
-        setStatusMessage('Reconnecting...');
-        break;
-      case 'DISCONNECTED':
-        setStatusMessage('Disconnected');
-        break;
-      case 'FAILED':
-        setStatusMessage('Connection failed. Retrying...');
-        break;
-      default:
-        setStatusMessage('Connecting...');
-    }
-  }, []);
+  // Derived connection states
+  const isConnected = connectionState === 'CONNECTED' && iceConnectionState === 'connected';
 
   // Handle camera stream
   const handleCameraStream = useCallback(() => {
@@ -157,8 +231,8 @@ export default function WaitingRoom() {
         <div className="rounded-xl bg-light-surface-container p-4 mb-6">
           <div className="flex items-center gap-sm mb-3">
             <span className={`w-2 h-2 rounded-full ${
-              isConnected ? 'bg-light-tertiary' :
-              isConnecting ? 'bg-light-primary animate-pulse' :
+              connectionState === 'CONNECTED' ? 'bg-light-tertiary' :
+              connectionState === 'CONNECTING' ? 'bg-light-primary animate-pulse' :
               'bg-light-error'
             }`} aria-hidden="true"></span>
             <span className="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">
@@ -167,9 +241,14 @@ export default function WaitingRoom() {
           </div>
 
           <div className="text-xs text-light-on-surface-variant font-mono">
+            {socketConnectionState !== 'CONNECTED' && (
+              <>
+                Socket: {socketConnectionState} ·
+              </>
+            )}
             {connectionState !== 'CONNECTED' && (
               <>
-                Socket: {connectionState} ·
+                WebRTC: {connectionState}
               </>
             )}
             ICE: {iceConnectionState}

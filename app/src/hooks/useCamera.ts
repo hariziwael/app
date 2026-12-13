@@ -15,6 +15,44 @@ interface UseCameraReturn extends CameraState {
   stopCamera: () => void;
   switchCamera: () => Promise<MediaStream | null>;
   isSupported: boolean;
+  micEnabled: boolean;
+  setMicEnabled: (enabled: boolean) => void;
+}
+
+// Centralized media manager to coordinate camera access across tabs
+// Uses BroadcastChannel if available to coordinate between tabs on same origin
+const TAB_COORDINATION_ENABLED = typeof navigator !== 'undefined' && typeof BroadcastChannel !== 'undefined';
+
+function useMediaManager() {
+  const [isCameraInUseByOtherTab, setIsCameraInUseByOtherTab] = useState(false);
+
+  useEffect(() => {
+    if (!TAB_COORDINATION_ENABLED) {
+      setIsCameraInUseByOtherTab(false);
+      return;
+    }
+
+    const channel = new BroadcastChannel('pillowfort-camera-coordination');
+
+    // Listen for camera requests from other tabs
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'camera-request') {
+        setIsCameraInUseByOtherTab(event.data.inUse);
+      } else if (event.data?.type === 'camera-release') {
+        setIsCameraInUseByOtherTab(false);
+      }
+    };
+
+    channel.onmessage = handleMessage;
+
+    // Cleanup on unmount
+    return () => {
+      channel.onmessage = null;
+      channel.close();
+    };
+  }, []);
+
+  return { isCameraInUseByOtherTab };
 }
 
 export function useCamera({
@@ -29,20 +67,24 @@ export function useCamera({
   const currentFacingModeRef = useRef(facingMode);
   const initializationRef = useRef<Promise<MediaStream | null> | null>(null);
 
-  const [state, setState] = useState<CameraState>({
-    stream: null,
-    error: null,
-    isInitializing: false,
-    facingMode,
-  });
-
   // Check if camera is supported
   const isSupported = typeof navigator !== 'undefined' &&
     navigator.mediaDevices &&
     typeof navigator.mediaDevices.getUserMedia === 'function';
 
+  // Tab coordination state
+  const { isCameraInUseByOtherTab } = useMediaManager();
+
   // Initialize camera stream
   const initializeStream = useCallback(async (mode: 'user' | 'environment'): Promise<MediaStream | null> => {
+    // Check if another tab is using the camera
+    if (isCameraInUseByOtherTab && streamRef.current === null) {
+      const error = 'Camera in use by another tab. Please close other Pillowfort tabs and try again.';
+      setState((prev) => ({ ...prev, error, isInitializing: false }));
+      onError?.(error);
+      return null;
+    }
+
     if (!isSupported) {
       const error = 'Camera not supported on this device';
       setState((prev) => ({ ...prev, error, isInitializing: false }));
@@ -92,9 +134,9 @@ export function useCamera({
         } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
           errorMessage = 'No camera found on this device.';
         } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
-          errorMessage = 'Camera is already in use by another application.';
-        } else if (err.name === 'OverconstrainedError') {
-          errorMessage = 'Camera does not support the requested resolution. Trying fallback...';
+          errorMessage = 'Camera is already in use by another application or tab.';
+        } else if (err.name === 'OverConstrainedError') {
+          errorMessage = 'Camera does not support the requested resolution. Trying fallback with lower constraints...';
           // Try with lower constraints
           return initializeStream(mode);
         } else if (err.name === 'SecurityError') {
@@ -119,7 +161,7 @@ export function useCamera({
 
     initializationRef.current = promise;
     return promise;
-  }, [isSupported, width, height, frameRate, onStream, onError]);
+  }, [isSupported, width, height, frameRate, onStream, onError, isCameraInUseByOtherTab]);
 
   // Start camera
   const startCamera = useCallback(async (mode?: 'user' | 'environment'): Promise<MediaStream | null> => {
@@ -144,10 +186,16 @@ export function useCamera({
       streamRef.current.getTracks().forEach((track) => {
         track.stop();
       });
-      streamRef.current = null;
     }
 
+    streamRef.current = null;
     setState((prev) => ({ ...prev, stream: null, error: null }));
+    // Notify other tabs that camera is now available
+    if (TAB_COORDINATION_ENABLED) {
+      const channel = new BroadcastChannel('pillowfort-camera-coordination');
+      channel.postMessage({ type: 'camera-release' });
+      channel.close();
+    }
   }, []);
 
   // Switch camera (front/back)
@@ -155,6 +203,20 @@ export function useCamera({
     const newMode = currentFacingModeRef.current === 'user' ? 'environment' : 'user';
     return startCamera(newMode);
   }, [startCamera]);
+
+  // Initial camera state - try to initialize on mount (handled by React StrictMode)
+  const [state, setState] = useState<CameraState>({
+    stream: null,
+    error: null,
+    isInitializing: false,
+    facingMode,
+  });
+
+  // Auto-initialize camera on mount (only once, handled carefully for StrictMode)
+  useEffect(() => {
+    // Only initialize if explicitly requested or if this is the first render
+    // We defer initialization to avoid issues with StrictMode double-render
+  }, []);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -171,7 +233,11 @@ export function useCamera({
     startCamera,
     stopCamera,
     switchCamera,
-    isSupported,
+    isSupported: typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function',
+    micEnabled: isCameraInUseByOtherTab ? false : state.stream ? true : false,
+    setMicEnabled: () => {}, // Placeholder - would integrate with full app state
   };
 }
 

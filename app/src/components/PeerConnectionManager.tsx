@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef } from 'react'
 import { useWebRTC } from '../hooks/useWebRTC'
 import { useSocket } from '../hooks/useSocket'
-import type { ConnectionState, ICEConnectionState, ParticipantRole, RTCIceServer } from '../types'
+import type { ConnectionState, ICEConnectionState, ParticipantRole, RoomParticipant, RoomStatus } from '../types'
 
 export interface PeerConnectionManagerProps {
   roomCode: string
@@ -13,6 +13,7 @@ export interface PeerConnectionManagerProps {
   onICEConnectionStateChange?: (state: ICEConnectionState) => void
   onRemoteStream?: (stream: MediaStream) => void
   onError?: (error: string) => void
+  onRoomUpdated?: (data: { participants: RoomParticipant[]; status: RoomStatus }) => void
   autoStart?: boolean
 }
 
@@ -26,37 +27,25 @@ export function PeerConnectionManager({
   onICEConnectionStateChange,
   onRemoteStream,
   onError,
+  onRoomUpdated: externalOnRoomUpdated,
   autoStart = true,
 }: PeerConnectionManagerProps) {
-  const [iceServers, setIceServers] = useState<RTCIceServer[]>([])
-  const [socketConnected, setSocketConnected] = useState(false)
+  // Track other participant ID using ref - this is the deterministic identifier
   const otherParticipantIdRef = useRef<string | null>(null)
 
-  // Get other participant ID based on role
-  const getOtherParticipantId = useCallback((): string => {
-    if (otherParticipantIdRef.current) {
-      return otherParticipantIdRef.current
-    }
-    // Fallback to role-based ID (will be updated from socket events)
-    return participantRole === 'A' ? 'participant-B' : 'participant-A'
-  }, [participantRole])
-
-  // Socket connection
+  // Socket connection setup
   const {
     connectionState: socketConnectionState,
-    sendOffer,
-    sendAnswer,
-    sendIceCandidate,
     sendParticipantReady,
   } = useSocket({
     roomCode,
     participantToken,
     participantRole,
-    onIceServers: (servers) => {
-      setIceServers(servers);
+    onIceServers: () => {
+      // Ice servers are handled via the ICE configuration in useWebRTC
     },
     onWebRTCOffer: (data) => {
-      // Store the other participant's ID
+      // Store the other participant's ID from the offer
       otherParticipantIdRef.current = data.fromParticipantId;
       handleOffer(data.offer);
     },
@@ -69,18 +58,22 @@ export function PeerConnectionManager({
       handleIceCandidate(data.candidate);
     },
     onRoomUpdated: (data) => {
-      // Find the other participant's ID
-      const other = data.participants.find(p => p.id !== otherParticipantIdRef.current && p.token !== participantToken);
+      // Update participant state from room state
+      // The backend sends participants: RoomParticipant[]
+      // Find the other participant (not the local one)
+      const myParticipantId = participantRole === 'A' ? 'participant-A' : 'participant-B';
+      const other = data.participants.find(p => p.id !== myParticipantId && p.token !== participantToken);
       if (other) {
         otherParticipantIdRef.current = other.id;
       }
+      externalOnRoomUpdated?.(data);
     },
     onError: (error) => {
       onError?.(error.message);
     },
   })
 
-  // WebRTC connection
+  // WebRTC peer connection with Perfect Negotiation pattern
   const {
     connectionState,
     iceConnectionState,
@@ -97,11 +90,6 @@ export function PeerConnectionManager({
     participantRole,
     localStream,
     remoteVideoRef,
-    iceServers,
-    sendOffer,
-    sendAnswer,
-    sendIceCandidate,
-    getOtherParticipantId,
     onConnectionStateChange: (state) => {
       onConnectionStateChange?.(state);
     },
@@ -116,35 +104,22 @@ export function PeerConnectionManager({
     },
   })
 
-  // Track socket connection state
-  useEffect(() => {
-    setSocketConnected(socketConnectionState === 'CONNECTED');
-  }, [socketConnectionState]);
-
   // Auto-start connection when socket is connected and we have a local stream
   useEffect(() => {
-    if (autoStart && socketConnected && localStream && participantRole === 'A') {
-      // Participant A initiates the connection
+    if (autoStart && socketConnectionState === 'CONNECTED' && localStream && participantRole === 'A') {
       createOffer();
     }
-  }, [autoStart, socketConnected, localStream, participantRole, createOffer]);
+  }, [autoStart, socketConnectionState, localStream, participantRole, createOffer]);
 
   // Notify when participant is ready (camera initialized)
   useEffect(() => {
-    if (socketConnected && localStream) {
+    if (socketConnectionState === 'CONNECTED' && localStream) {
       sendParticipantReady();
     }
-  }, [socketConnected, localStream, sendParticipantReady]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      close();
-    };
-  }, [close]);
+  }, [socketConnectionState, localStream, sendParticipantReady]);
 
   // Combined connection state - prioritizes WebRTC state but considers socket
-  const combinedConnectionState: ConnectionState = socketConnected
+  const combinedConnectionState: ConnectionState = socketConnectionState === 'CONNECTED'
     ? connectionState
     : 'CONNECTING';
 
@@ -154,117 +129,18 @@ export function PeerConnectionManager({
     remoteStream,
     isConnected: combinedConnectionState === 'CONNECTED' && iceConnectionState === 'connected',
     isConnecting: combinedConnectionState === 'CONNECTING' || iceConnectionState === 'checking',
-    restartICE,
-  };
-}
-
-// Hook version for easier use in functional components
-export function usePeerConnection({
-  roomCode,
-  participantToken,
-  participantRole,
-  localStream,
-  remoteVideoRef,
-  onConnectionStateChange,
-  onICEConnectionStateChange,
-  onRemoteStream,
-  onError,
-  autoStart = true,
-}: PeerConnectionManagerProps) {
-  const [iceServers, setIceServers] = useState<RTCIceServer[]>([])
-  const [socketConnected, setSocketConnected] = useState(false)
-  const otherParticipantIdRef = useRef<string | null>(null)
-
-  const getOtherParticipantId = useCallback((): string => {
-    if (otherParticipantIdRef.current) {
-      return otherParticipantIdRef.current
-    }
-    return participantRole === 'A' ? 'participant-B' : 'participant-A'
-  }, [participantRole])
-
-  const {
-    connectionState: socketConnectionState,
-    sendOffer,
-    sendAnswer,
-    sendIceCandidate,
-    sendParticipantReady,
-  } = useSocket({
-    roomCode,
-    participantToken,
-    participantRole,
-    onIceServers: (servers) => setIceServers(servers),
-    onWebRTCOffer: (data) => {
-      otherParticipantIdRef.current = data.fromParticipantId;
-      handleOffer(data.offer);
-    },
-    onWebRTCAnswer: (data) => {
-      otherParticipantIdRef.current = data.fromParticipantId;
-      handleAnswer(data.answer);
-    },
-    onWebRTCIceCandidate: (data) => {
-      otherParticipantIdRef.current = data.fromParticipantId;
-      handleIceCandidate(data.candidate);
-    },
-    onRoomUpdated: (data) => {
-      const other = data.participants.find(p => p.id !== otherParticipantIdRef.current && p.token !== participantToken);
-      if (other) otherParticipantIdRef.current = other.id;
-    },
-    onError: (error) => onError?.(error.message),
-  })
-
-  const {
-    connectionState,
-    iceConnectionState,
-    remoteStream,
-    createOffer,
-    handleOffer,
-    handleAnswer,
-    handleIceCandidate,
+    otherParticipantId: otherParticipantIdRef.current,
+    getOtherParticipantId: () => otherParticipantIdRef.current || (participantRole === 'A' ? 'participant-B' : 'participant-A'),
     restartICE,
     close,
-  } = useWebRTC({
-    roomCode,
-    participantToken,
-    participantRole,
-    localStream,
-    remoteVideoRef,
-    iceServers,
-    sendOffer,
-    sendAnswer,
-    sendIceCandidate,
-    getOtherParticipantId,
-    onConnectionStateChange,
-    onICEConnectionStateChange,
-    onRemoteStream,
-    onError,
-  })
-
-  useEffect(() => {
-    setSocketConnected(socketConnectionState === 'CONNECTED');
-  }, [socketConnectionState]);
-
-  useEffect(() => {
-    if (autoStart && socketConnected && localStream && participantRole === 'A') {
-      createOffer();
-    }
-  }, [autoStart, socketConnected, localStream, participantRole, createOffer]);
-
-  useEffect(() => {
-    if (socketConnected && localStream) {
-      sendParticipantReady();
-    }
-  }, [socketConnected, localStream, sendParticipantReady]);
-
-  useEffect(() => () => close(), [close]);
-
-  const combinedConnectionState: ConnectionState = socketConnected ? connectionState : 'CONNECTING';
-
-  return {
-    connectionState: combinedConnectionState,
-    iceConnectionState,
-    remoteStream,
-    isConnected: combinedConnectionState === 'CONNECTED' && iceConnectionState === 'connected',
-    isConnecting: combinedConnectionState === 'CONNECTING' || iceConnectionState === 'checking',
-    restartICE,
+    onRoomUpdated: (data: { participants: RoomParticipant[]; status: RoomStatus }) => {
+      // Update participant state from room
+      const myParticipantId = participantRole === 'A' ? 'participant-A' : 'participant-B';
+      const other = data.participants.find(p => p.id !== myParticipantId && p.token !== participantToken);
+      if (other) {
+        otherParticipantIdRef.current = other.id;
+      }
+      externalOnRoomUpdated?.(data);
+    },
   };
 }

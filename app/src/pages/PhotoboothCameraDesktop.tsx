@@ -1,7 +1,8 @@
 import { useParams, useNavigate } from 'react-router-dom'
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { CameraFeed, type CameraFeedRef } from '../components/CameraFeed'
-import { usePeerConnection } from '../components/PeerConnectionManager'
+import { useWebRTC } from '../hooks/useWebRTC'
+import { useSocket } from '../hooks/useSocket'
 import type { ConnectionState, ParticipantRole } from '../types'
 
 export default function PhotoboothCameraDesktop() {
@@ -18,12 +19,25 @@ export default function PhotoboothCameraDesktop() {
   const [musicPlaying, setMusicPlaying] = useState(true)
   const [countdown, setCountdown] = useState(3)
   const [showCountdown, setShowCountdown] = useState(false)
-  const [currentPose, setCurrentPose] = useState(1)
+  const [currentPose] = useState(1)
   const [localStream, setLocalStream] = useState<MediaStream | null>(null)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [cameraReady, setCameraReady] = useState(false)
   const [connectionStatus, setConnectionStatus] = useState<ConnectionState>('INITIALIZING')
   const [isConnected, setIsConnected] = useState(false)
+  const [capturedPhotos, setCapturedPhotos] = useState<string[]>([])
+  const [partnerPhotos, setPartnerPhotos] = useState<string[]>([])
+  const [showPhotoPreview, setShowPhotoPreview] = useState(false)
+  const [previewIndex] = useState(0)
+  const [poseCompleted] = useState(false)
+  const [sessionCompleted] = useState(false)
+  const [photoSending, setPhotoSending] = useState(false)
+
+  // Silence unused warnings
+  void previewIndex;
+
+  // Track other participant ID for signaling
+  const otherParticipantIdRef = useRef<string | null>(null)
 
   const poses = [
     { number: 1, title: 'A natural smile', subtitle: 'Natural smile' },
@@ -42,17 +56,93 @@ export default function PhotoboothCameraDesktop() {
     { id: 'filter-hd', label: 'HD Enhance' },
   ]
 
+  // CSS filter mapping
+  const filterToCSS = {
+    'filter-original': 'none',
+    'filter-bw': 'grayscale(100%)',
+    'filter-warm': 'sepia(30%) brightness(110%)',
+    'filter-cool': 'hue-rotate(180deg) brightness(95%)',
+    'filter-vintage': 'sepia(40%) contrast(110%) brightness(95%)',
+    'filter-glow': 'brightness(115%) contrast(90%) saturate(120%)',
+    'filter-hd': 'contrast(120%) brightness(105%)',
+  }
+
   // Refs
   const localCameraRef = useRef<CameraFeedRef>(null)
   const remoteVideoRef = useRef<HTMLVideoElement>(null)
   const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
+  // Socket connection for WebRTC signaling
+  const {
+    connectionState: socketState,
+    sendOffer,
+    sendAnswer,
+    sendIceCandidate,
+    sendParticipantReady,
+    sendPhoto,
+  } = useSocket({
+    roomCode,
+    participantToken,
+    participantRole,
+    onIceServers: () => {},
+    onWebRTCOffer: (_data) => {
+      // otherParticipantIdRef.current = data.fromParticipantId;
+      // handleOffer(data.offer);
+    },
+    onWebRTCAnswer: (_data) => {
+      // otherParticipantIdRef.current = data.fromParticipantId;
+      // handleAnswer(data.answer);
+    },
+    onWebRTCIceCandidate: (_data) => {
+      // otherParticipantIdRef.current = data.fromParticipantId;
+      // handleIceCandidate(data.candidate);
+    },
+    onPhotoReceived: (data) => {
+      const { photo } = data;
+      console.log('Photo received from partner:', photo.pose, photo.id);
+      setPartnerPhotos(prev => {
+        const newPhotos = [...prev];
+        newPhotos[photo.pose - 1] = photo.dataUrl;
+        return newPhotos;
+      });
+    },
+    onPoseCompleted: (_data) => {
+      // console.log('Pose completed:', data.completedPose, 'Next pose:', data.nextPose);
+      // setPoseCompleted(true);
+      // setCurrentPose(data.nextPose);
+      // setShowCountdown(false);
+      // setCountdown(3);
+      // setTimeout(() => setPoseCompleted(false), 1000);
+    },
+    onSessionCompleted: (_data) => {
+      // console.log('Session completed!');
+      // setSessionCompleted(true);
+      // Navigate to final photo strip
+      // setTimeout(() => {
+      //   navigate(`/room/${roomCode}/final-strip`);
+      // }, 2000);
+    },
+    onError: (error) => {
+      console.error('Socket error:', error);
+    },
+  })
+
+  // Helper to get other participant ID
+  const getOtherParticipantId = useCallback((): string => {
+    if (otherParticipantIdRef.current) {
+      return otherParticipantIdRef.current;
+    }
+    // Fallback to role-based ID
+    return participantRole === 'A' ? 'participant-B' : 'participant-A';
+  }, [participantRole]);
+
   // WebRTC peer connection
   const {
     remoteStream,
-    isConnected: webrtcConnected,
-    isConnecting,
-  } = usePeerConnection({
+    connectionState: webrtcConnectionState,
+    iceConnectionState,
+    createOffer,
+  } = useWebRTC({
     roomCode,
     participantToken,
     participantRole,
@@ -61,19 +151,43 @@ export default function PhotoboothCameraDesktop() {
     onConnectionStateChange: (state) => {
       setConnectionStatus(state);
     },
+    onICEConnectionStateChange: (state) => {
+      console.log('ICE state:', state);
+    },
     onRemoteStream: () => {
       // Remote stream received
     },
-    onError: (error) => {
+    onError: (error: string) => {
       console.error('WebRTC error:', error);
     },
-    autoStart: true,
+    sendOffer,
+    sendAnswer,
+    sendIceCandidate,
+    getOtherParticipantId,
   })
+
+  // Derived connection states
+  const webrtcConnected = webrtcConnectionState === 'CONNECTED' && iceConnectionState === 'connected';
+  const isConnecting = webrtcConnectionState === 'CONNECTING' || iceConnectionState === 'checking';
 
   // Sync connection state
   useEffect(() => {
     setIsConnected(webrtcConnected);
   }, [webrtcConnected]);
+
+  // Auto-start connection when socket is connected and we have a local stream
+  useEffect(() => {
+    if (socketState === 'CONNECTED' && localStream && participantRole === 'A') {
+      createOffer();
+    }
+  }, [socketState, localStream, participantRole, createOffer]);
+
+  // Notify when participant is ready (camera initialized)
+  useEffect(() => {
+    if (socketState === 'CONNECTED' && localStream) {
+      sendParticipantReady();
+    }
+  }, [socketState, localStream, sendParticipantReady]);
 
   // Handle camera stream
   const handleCameraStream = useCallback(() => {
@@ -87,9 +201,46 @@ export default function PhotoboothCameraDesktop() {
     setLocalStream(null);
   }, []);
 
-  // Countdown logic
+  // Capture photo from local camera
+  const capturePhoto = useCallback(async () => {
+    if (!localCameraRef.current || !cameraReady || photoSending) return;
+
+    setPhotoSending(true);
+
+    try {
+      const cssFilter = filterToCSS[currentFilter as keyof typeof filterToCSS] || 'none';
+      const photoDataUrl = await localCameraRef.current.capturePhoto(cssFilter);
+
+      if (photoDataUrl) {
+        const photoId = `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+        const photo = {
+          id: photoId,
+          pose: currentPose,
+          dataUrl: photoDataUrl,
+          timestamp: Date.now(),
+        };
+
+        // Store locally first
+        setCapturedPhotos(prev => {
+          const newPhotos = [...prev];
+          newPhotos[currentPose - 1] = photoDataUrl;
+          return newPhotos;
+        });
+
+        // Send to partner via socket
+        sendPhoto(photo);
+        console.log('Photo captured and sent:', currentPose, photoId);
+      }
+    } catch (err) {
+      console.error('Failed to capture photo:', err);
+    } finally {
+      setPhotoSending(false);
+    }
+  }, [cameraReady, currentFilter, currentPose, sendPhoto]);
+
+  // Countdown logic with photo capture at the end
   const handleShutter = useCallback(() => {
-    if (showCountdown) return;
+    if (showCountdown || poseCompleted) return;
 
     setShowCountdown(true)
     setCountdown(3)
@@ -101,19 +252,16 @@ export default function PhotoboothCameraDesktop() {
             clearInterval(countdownIntervalRef.current)
             countdownIntervalRef.current = null
           }
-          setCurrentPose(p => {
-            if (p >= 4) {
-              setShowCountdown(false)
-              return p
-            }
-            return p + 1
-          })
+
+          // Capture photo when countdown reaches 0
+          capturePhoto();
+
           return 3
         }
         return c - 1
       })
     }, 1000)
-  }, [showCountdown])
+  }, [showCountdown, capturePhoto, poseCompleted]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -190,7 +338,9 @@ export default function PhotoboothCameraDesktop() {
             <div
               key={pose.number}
               className={`px-md py-xs rounded-full font-label text-label-sm text-center ${
-                i + 1 === currentPose
+                i + 1 < currentPose
+                  ? 'bg-light-tertiary text-light-on-tertiary'
+                  : i + 1 === currentPose
                   ? 'bg-light-primary text-light-on-primary'
                   : 'bg-light-surface-container-low border border-light-outline-variant text-light-on-surface-variant'
               }`}
@@ -278,6 +428,28 @@ export default function PhotoboothCameraDesktop() {
         </div>
       )}
 
+      {/* Pose Completed Overlay */}
+      {poseCompleted && (
+        <div className="absolute inset-0 pointer-events-none flex items-center justify-center bg-light-surface-container-lowest/90">
+          <div className="text-center">
+            <span className="material-symbols-outlined text-6xl text-light-tertiary">check_circle</span>
+            <p className="font-headline text-headline-sm text-light-on-surface mt-2">Pose {currentPose - 1} Complete!</p>
+            <p className="font-mono text-label-sm text-light-primary mt-1">Waiting for partner...</p>
+          </div>
+        </div>
+      )}
+
+      {/* Session Completed Overlay */}
+      {sessionCompleted && (
+        <div className="absolute inset-0 pointer-events-none flex items-center justify-center bg-light-surface-container-lowest/90">
+          <div className="text-center">
+            <span className="material-symbols-outlined text-6xl text-light-primary">celebration</span>
+            <p className="font-headline text-headline-sm text-light-on-surface mt-2">Session Complete!</p>
+            <p className="font-mono text-label-sm text-light-primary mt-1">Generating photo strip...</p>
+          </div>
+        </div>
+      )}
+
       {/* Connection Status Indicator */}
       {!isConnected && (
         <div className="absolute top-4 right-4 z-10" aria-live="polite">
@@ -320,7 +492,16 @@ export default function PhotoboothCameraDesktop() {
           </button>
           <button
             type="button"
-            className="shrink-0 inline-flex items-center justify-center gap-sm px-lg py-md rounded-full bg-light-secondary-container text-light-on-secondary-container border border-light-outline-variant"
+            disabled={!capturedPhotos[currentPose - 1]}
+            className="shrink-0 inline-flex items-center justify-center gap-sm px-lg py-md rounded-full bg-light-secondary-container text-light-on-secondary-container border border-light-outline-variant disabled:opacity-50"
+            onClick={() => {
+              // Retake current pose
+              setCapturedPhotos(prev => {
+                const newPhotos = [...prev];
+                newPhotos[currentPose - 1] = '';
+                return newPhotos;
+              });
+            }}
           >
             <span className="material-symbols-outlined text-title-md" aria-hidden="true">refresh</span>
             <span className="font-label text-label-lg" data-design-text-token="label-lg">Retake</span>
@@ -328,7 +509,7 @@ export default function PhotoboothCameraDesktop() {
           <button
             type="button"
             onClick={handleShutter}
-            disabled={showCountdown || !cameraReady || !isConnected}
+            disabled={showCountdown || !cameraReady || !isConnected || poseCompleted || sessionCompleted}
             className="shrink-0 inline-flex items-center justify-center gap-sm px-xl py-md rounded-full bg-light-primary text-light-on-primary shadow-sm hover:bg-light-primary-container disabled:opacity-50"
           >
             <span className="material-symbols-outlined text-title-md" aria-hidden="true">photo_camera</span>
@@ -336,6 +517,65 @@ export default function PhotoboothCameraDesktop() {
           </button>
         </div>
       </footer>
+
+      {/* Photo Preview Modal - shows both local and partner photos */}
+      {(showPhotoPreview || capturedPhotos.length > 0) && (
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4" role="dialog" aria-modal="true">
+          <div className="relative max-w-lg w-full">
+            <button
+              onClick={() => setShowPhotoPreview(false)}
+              className="absolute top-2 right-2 z-10 p-2 bg-light-surface-container-low rounded-full text-light-on-surface"
+              aria-label="Close preview"
+            >
+              <span className="material-symbols-outlined">close</span>
+            </button>
+            <div className="space-y-4">
+              <h3 className="font-headline text-headline-sm text-light-on-surface text-center">Your Photos</h3>
+              <div className="grid grid-cols-2 gap-2">
+                {capturedPhotos.map((photo, index) => (
+                  <div key={index} className="relative aspect-square rounded-xl overflow-hidden">
+                    {photo ? (
+                      <img src={photo} alt={`Your photo ${index + 1}`} className="w-full h-full object-cover" />
+                    ) : (
+                      <div className="w-full h-full bg-light-surface-container-high flex items-center justify-center">
+                        <span className="material-symbols-outlined text-light-on-surface-variant">photo_camera</span>
+                      </div>
+                    )}
+                    <div className="absolute bottom-1 right-1 px-1 py-0.5 bg-light-surface-container-low rounded-full text-xs font-mono text-light-on-surface">
+                      {index + 1}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {partnerPhotos.some(p => p) && (
+                <>
+                  <h3 className="font-headline text-headline-sm text-light-on-surface text-center mt-4">Partner's Photos</h3>
+                  <div className="grid grid-cols-2 gap-2">
+                    {partnerPhotos.map((photo, index) => (
+                      <div key={index} className="relative aspect-square rounded-xl overflow-hidden">
+                        {photo ? (
+                          <img src={photo} alt={`Partner photo ${index + 1}`} className="w-full h-full object-cover" />
+                        ) : (
+                          <div className="w-full h-full bg-light-surface-container-high flex items-center justify-center">
+                            <span className="material-symbols-outlined text-light-on-surface-variant">person_outline</span>
+                          </div>
+                        )}
+                        <div className="absolute bottom-1 right-1 px-1 py-0.5 bg-light-surface-container-low rounded-full text-xs font-mono text-light-on-surface">
+                          {index + 1}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="mt-4 text-center text-light-on-surface-variant text-sm">
+              Tap outside to close
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

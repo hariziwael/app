@@ -1,26 +1,31 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react'
 import type {
   ConnectionState,
   ICEConnectionState,
-  ParticipantRole,
   RTCIceServer,
+  RTCSessionDescriptionInit,
+  RTCIceCandidateInit,
 } from '../types';
+
+// Import centralized config with TURN support
+import { fetchIceServers, getStunOnlyIceServers } from '../config';
 
 interface UseWebRTCOptions {
   roomCode: string;
   participantToken: string;
-  participantRole: ParticipantRole;
+  participantRole: string;
   localStream: MediaStream | null;
   remoteVideoRef: React.RefObject<HTMLVideoElement | null>;
-  iceServers: RTCIceServer[];
-  sendOffer: (offer: RTCSessionDescriptionInit, targetParticipantId: string) => void;
-  sendAnswer: (answer: RTCSessionDescriptionInit, targetParticipantId: string) => void;
-  sendIceCandidate: (candidate: RTCIceCandidateInit, targetParticipantId: string) => void;
-  getOtherParticipantId: () => string;
   onConnectionStateChange?: (state: ConnectionState) => void;
   onICEConnectionStateChange?: (state: ICEConnectionState) => void;
   onRemoteStream?: (stream: MediaStream) => void;
   onError?: (error: string) => void;
+  onMicrophoneToggle?: (enabled: boolean) => void;
+  // Signaling callbacks - provided by caller (from useSocket)
+  sendOffer?: (offer: RTCSessionDescriptionInit, targetParticipantId: string) => void;
+  sendAnswer?: (answer: RTCSessionDescriptionInit, targetParticipantId: string) => void;
+  sendIceCandidate?: (candidate: RTCIceCandidateInit, targetParticipantId: string) => void;
+  getOtherParticipantId?: () => string;
 }
 
 interface UseWebRTCReturn {
@@ -30,28 +35,33 @@ interface UseWebRTCReturn {
   createOffer: () => Promise<void>;
   handleOffer: (offer: RTCSessionDescriptionInit) => Promise<void>;
   handleAnswer: (answer: RTCSessionDescriptionInit) => Promise<void>;
-  handleIceCandidate: (candidate: RTCIceCandidateInit) => Promise<void>;
+  handleIceCandidate: (candidate: RTCIceCandidateInit) => void;
   addLocalStream: (stream: MediaStream) => void;
   removeLocalStream: () => void;
   restartICE: () => Promise<void>;
   close: () => void;
+  toggleMicrophone: () => Promise<boolean>;
+  micEnabled: boolean;
 }
 
+// Initialize with STUN-only servers, then upgrade when TURN credentials are fetched
+const initialIceServers = getStunOnlyIceServers();
+
 export function useWebRTC({
-  roomCode: _roomCode,
-  participantToken: _participantToken,
+  roomCode,
+  participantToken,
   participantRole,
   localStream,
   remoteVideoRef,
-  iceServers,
-  sendOffer,
-  sendAnswer,
-  sendIceCandidate,
-  getOtherParticipantId,
   onConnectionStateChange,
   onICEConnectionStateChange,
   onRemoteStream,
   onError,
+  onMicrophoneToggle,
+  sendOffer,
+  sendAnswer,
+  sendIceCandidate,
+  getOtherParticipantId,
 }: UseWebRTCOptions): UseWebRTCReturn {
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const iceCandidateBufferRef = useRef<RTCIceCandidateInit[]>([]);
@@ -59,9 +69,37 @@ export function useWebRTC({
   const isCreatingOfferRef = useRef(false);
   const isProcessingOfferRef = useRef(false);
 
+  // ICE servers state - starts with STUN, upgrades to TURN when fetched
+  const [iceServers, setIceServers] = useState<RTCIceServer[]>(initialIceServers);
+
+  // Fetch ICE servers from backend (with Cloudflare TURN credentials)
+  const fetchAndSetIceServers = useCallback(async () => {
+    try {
+      const servers = await fetchIceServers(roomCode, participantToken);
+      setIceServers(servers);
+
+      // If we already have a peer connection, trigger ICE restart with new servers
+      if (peerConnectionRef.current) {
+        console.log('[useWebRTC] Updating ICE servers on existing connection');
+        // Note: RTCPeerConnection doesn't support dynamic ICE server updates directly
+        // A full ICE restart with new configuration would require recreating the connection
+        // For now, the new servers will be used for future connections/restarts
+      }
+    } catch (error) {
+      console.warn('[useWebRTC] Failed to fetch ICE servers, using STUN-only:', error);
+    }
+  }, [roomCode, participantToken]);
+
+  // Fetch ICE servers on mount
+  useEffect(() => {
+    fetchAndSetIceServers();
+  }, [fetchAndSetIceServers]);
+
+  // State
   const [connectionState, setConnectionState] = useState<ConnectionState>('DISCONNECTED');
   const [iceConnectionState, setICEConnectionState] = useState<ICEConnectionState>('new');
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [micEnabled, setMicEnabled] = useState(false);
 
   // Notify connection state change
   const notifyConnectionStateChange = useCallback((state: ConnectionState) => {
@@ -82,17 +120,17 @@ export function useWebRTC({
     }
 
     const pc = new RTCPeerConnection({
-      iceServers,
+      iceServers: iceServers,
       iceTransportPolicy: 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
 
-    // ICE candidate handling
+    // ICE candidate handling - EMIT LOCAL CANDIDATES
     pc.onicecandidate = (event: RTCPeerConnectionIceEvent) => {
-      if (event.candidate) {
+      if (event.candidate && sendIceCandidate && getOtherParticipantId) {
         const targetParticipantId = getOtherParticipantId();
-        sendIceCandidate(event.candidate, targetParticipantId);
+        sendIceCandidate(event.candidate.toJSON(), targetParticipantId);
       }
     };
 
@@ -157,14 +195,14 @@ export function useWebRTC({
     return pc;
   }, [
     iceServers,
-    getOtherParticipantId,
-    sendIceCandidate,
-    notifyConnectionStateChange,
-    notifyICEConnectionStateChange,
-    onError,
-    remoteVideoRef,
-    onRemoteStream,
     participantRole,
+    notifyICEConnectionStateChange,
+    notifyConnectionStateChange,
+    onError,
+    onRemoteStream,
+    remoteVideoRef,
+    sendIceCandidate,
+    getOtherParticipantId,
   ]);
 
   // Add local stream to peer connection
@@ -178,10 +216,16 @@ export function useWebRTC({
       }
     });
 
-    // Add new tracks
+    // Add video tracks only (photo-only - no audio)
     stream.getTracks().forEach((track) => {
-      pc.addTrack(track, stream);
+      if (track.kind === 'video') {
+        pc.addTrack(track, stream);
+      }
     });
+
+    // Set initial microphone state - disabled for photo-only
+    // micEnabled is managed separately and not requested from camera
+    setMicEnabled(false);
   }, [createPeerConnection]);
 
   // Remove local stream
@@ -193,6 +237,7 @@ export function useWebRTC({
         }
       });
     }
+    setMicEnabled(false);
   }, []);
 
   // Create offer
@@ -206,13 +251,16 @@ export function useWebRTC({
     try {
       const offer = await pc.createOffer({
         offerToReceiveVideo: true,
-        offerToReceiveAudio: false,
+        offerToReceiveAudio: false, // Photo-only - no audio
       });
 
       await pc.setLocalDescription(offer);
 
-      const targetParticipantId = getOtherParticipantId();
-      sendOffer(offer, targetParticipantId);
+      // EMIT OFFER via signaling callback
+      if (sendOffer && getOtherParticipantId) {
+        const targetParticipantId = getOtherParticipantId();
+        sendOffer(offer, targetParticipantId);
+      }
     } catch (err) {
       console.error('Error creating offer:', err);
       notifyConnectionStateChange('FAILED');
@@ -220,7 +268,7 @@ export function useWebRTC({
     } finally {
       isCreatingOfferRef.current = false;
     }
-  }, [createPeerConnection, getOtherParticipantId, sendOffer, notifyConnectionStateChange, onError]);
+  }, [createPeerConnection, notifyConnectionStateChange, onError, sendOffer, getOtherParticipantId]);
 
   // Handle remote offer
   const handleOffer = useCallback(async (offer: RTCSessionDescriptionInit) => {
@@ -248,8 +296,11 @@ export function useWebRTC({
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      const targetParticipantId = getOtherParticipantId();
-      sendAnswer(answer, targetParticipantId);
+      // EMIT ANSWER via signaling callback
+      if (sendAnswer && getOtherParticipantId) {
+        const targetParticipantId = getOtherParticipantId();
+        sendAnswer(answer, targetParticipantId);
+      }
     } catch (err) {
       console.error('Error handling offer:', err);
       notifyConnectionStateChange('FAILED');
@@ -257,7 +308,7 @@ export function useWebRTC({
     } finally {
       isProcessingOfferRef.current = false;
     }
-  }, [createPeerConnection, getOtherParticipantId, sendAnswer, notifyConnectionStateChange, onError]);
+  }, [createPeerConnection, notifyConnectionStateChange, onError, sendAnswer, getOtherParticipantId]);
 
   // Handle remote answer
   const handleAnswer = useCallback(async (answer: RTCSessionDescriptionInit) => {
@@ -313,13 +364,16 @@ export function useWebRTC({
       const offer = await pc.createOffer({ iceRestart: true });
       await pc.setLocalDescription(offer);
 
-      const targetParticipantId = getOtherParticipantId();
-      sendOffer(offer, targetParticipantId);
+      // EMIT ICE RESTART OFFER
+      if (sendOffer && getOtherParticipantId) {
+        const targetParticipantId = getOtherParticipantId();
+        sendOffer(offer, targetParticipantId);
+      }
     } catch (err) {
       console.error('Error restarting ICE:', err);
       onError?.('Failed to restart ICE connection');
     }
-  }, [getOtherParticipantId, sendOffer, onError]);
+  }, [onError, sendOffer, getOtherParticipantId]);
 
   // Close peer connection
   const close = useCallback(() => {
@@ -337,9 +391,20 @@ export function useWebRTC({
     iceCandidateBufferRef.current = [];
     remoteDescriptionSetRef.current = false;
     setRemoteStream(null);
+    setMicEnabled(false);
     notifyConnectionStateChange('DISCONNECTED');
     notifyICEConnectionStateChange('closed');
   }, [notifyConnectionStateChange, notifyICEConnectionStateChange]);
+
+  // Toggle microphone (photo-only - kept for interface compatibility but not used)
+  const toggleMicrophone = useCallback(async (): Promise<boolean> => {
+    // Photo-only application - microphone not used
+    // Kept for interface compatibility
+    const newEnabled = !micEnabled;
+    setMicEnabled(newEnabled);
+    onMicrophoneToggle?.(newEnabled);
+    return newEnabled;
+  }, [micEnabled, onMicrophoneToggle]);
 
   // Handle local stream changes
   useEffect(() => {
@@ -373,5 +438,7 @@ export function useWebRTC({
     removeLocalStream,
     restartICE,
     close,
+    toggleMicrophone,
+    micEnabled,
   };
 }

@@ -15,6 +15,10 @@ export type RTCIceServer = {
   credential?: string;
 };
 
+// Re-export WebRTC types for convenience
+export type RTCSessionDescriptionInit = globalThis.RTCSessionDescriptionInit;
+export type RTCIceCandidateInit = globalThis.RTCIceCandidateInit;
+
 export interface RoomParticipant {
   id: string;
   name: string;
